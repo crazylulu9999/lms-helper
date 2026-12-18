@@ -98,7 +98,7 @@ async function main() {
     }
   }
 
-  const { dir, deletePath, sweepFolder, sharedBySibling, freedBytes } = await planRemoval(
+  const { dir, deletePaths, sweepFolder, sharedBySibling, freedBytes } = await planRemoval(
     target,
     models,
     folder,
@@ -109,7 +109,7 @@ async function main() {
       (target.quantization?.name ? ` ${c.dim(target.quantization.name)}` : ""),
   );
   console.error(`${c.dim("Size:    ")}${formatBytes(freedBytes)}`);
-  console.error(`${c.dim("Location:")} ${deletePath}`);
+  console.error(`${c.dim("Location:")} ${deletePaths.join("\n          ")}`);
   if (sweepFolder) {
     console.error(c.dim("         (includes any mmproj/config siblings in this folder)"));
   } else if (sharedBySibling) {
@@ -132,11 +132,11 @@ async function main() {
   }
 
   // `recursive: true` handles single files, folder-style variant paths, and a swept folder alike.
-  await fsp.rm(deletePath, { recursive: true, force: true });
+  for (const p of deletePaths) await fsp.rm(p, { recursive: true, force: true });
   if (sweepFolder) {
     await pruneEmptyParents(dir, folder);
   } else {
-    await cleanPartials(absPath);
+    for (const p of deletePaths) await cleanPartials(p);
     await pruneEmptyParents(absPath, folder);
   }
   console.error(c.green(`✓ Removed "${target.modelKey}" — freed ${formatBytes(freedBytes)}.`));

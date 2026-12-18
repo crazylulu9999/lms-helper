@@ -165,6 +165,22 @@ export function pathIsAtOrInside(parentPath, childPath) {
 }
 
 /**
+ * Every file name of a split GGUF (`name-00001-of-00003.gguf` → all three names), or just the
+ * name itself when it isn't split. LM Studio lists a split model by its first shard only.
+ */
+export function shardNames(fileName) {
+  const m = /^(.+-)\d{5}-of-(\d{5})(\.gguf)$/i.exec(fileName);
+  if (!m) return [fileName];
+  const total = Number.parseInt(m[2], 10);
+  return Array.from({ length: total }, (_, i) => `${m[1]}${String(i + 1).padStart(5, "0")}-of-${m[2]}${m[3]}`);
+}
+
+/** Absolute paths of every shard belonging to the model file at `absPath`. */
+export function shardPaths(absPath) {
+  return shardNames(path.basename(absPath)).map((n) => path.join(path.dirname(absPath), n));
+}
+
+/**
  * Decide what `model:rm` should actually delete, and how much space that frees. For a flat
  * GGUF repo folder, a quant's own file has siblings (an mmproj projector, config.json) that
  * live NEXT TO it, not inside it — deleting just the quant orphans them, and a stale
@@ -172,7 +188,10 @@ export function pathIsAtOrInside(parentPath, childPath) {
  * the whole containing folder is swept instead of just the one file, but only when no OTHER
  * downloaded model still has a file in that same folder (a sibling quant needs it).
  *
- * @returns { absPath, dir, deletePath, sweepFolder, sharedBySibling, freedBytes }
+ * `deletePaths` is the folder when sweeping, otherwise the model's own path — every shard of it
+ * for a split GGUF.
+ *
+ * @returns { absPath, dir, deletePaths, sweepFolder, sharedBySibling, freedBytes }
  */
 export async function planRemoval(target, models, folder) {
   const absPath = absPathOf(target, folder);
@@ -187,13 +206,19 @@ export async function planRemoval(target, models, folder) {
   const sharedBySibling =
     isFile && models.some((m) => m !== target && path.dirname(absPathOf(m, folder)) === dir);
   const sweepFolder = isFile && !sharedBySibling;
+  const ownPaths = isFile ? shardPaths(absPath) : [absPath];
+  let freedBytes = target.sizeBytes;
+  if (sharedBySibling) {
+    const sizes = await Promise.all(ownPaths.map((p) => fsp.stat(p).then((s) => s.size, () => 0)));
+    freedBytes = sizes.reduce((a, b) => a + b, 0);
+  }
   return {
     absPath,
     dir,
-    deletePath: sweepFolder ? dir : absPath,
+    deletePaths: sweepFolder ? [dir] : ownPaths,
     sweepFolder,
     sharedBySibling,
-    freedBytes: isFile && sharedBySibling ? stat.size : target.sizeBytes,
+    freedBytes,
   };
 }
 
@@ -863,8 +888,11 @@ function clearProgress() {
  * `attempts` times with a short backoff; 401/403 (no access) and 404 (not found) fail
  * immediately. Never throws — returns `{ ok: false, reason, retryable }` so the caller can
  * fall back to `lms get` cleanly.
+ *
+ * With `stage: true` the verified temp file is left in place and returned as `tmpPath`
+ * instead of being renamed, so a caller can swap several files in together.
  */
-export async function downloadFileDirect({ url, destAbsPath, token, label, attempts = 3 }) {
+export async function downloadFileDirect({ url, destAbsPath, token, label, attempts = 3, stage = false }) {
   const dir = path.dirname(destAbsPath);
   const tmpPath = path.join(dir, `downloading_${path.basename(destAbsPath)}.part`);
   await fsp.mkdir(dir, { recursive: true });
@@ -919,6 +947,7 @@ export async function downloadFileDirect({ url, destAbsPath, token, label, attem
         break;
       }
 
+      if (stage) return { ok: true, tmpPath, bytes: (await fsp.stat(tmpPath)).size };
       await fsp.rename(tmpPath, destAbsPath);
       return { ok: true, bytes: (await fsp.stat(destAbsPath)).size };
     } catch (e) {
@@ -931,51 +960,71 @@ export async function downloadFileDirect({ url, destAbsPath, token, label, attem
 }
 
 /**
- * Direct-download a model's primary file, plus (for a GGUF vision model) its upstream
- * mmproj sibling from the same repo directory — refreshing it too, so redownload can heal a
- * stale or missing mmproj, not just the main weights. mmproj lookup/refresh is best-effort:
- * a failed sibling listing or mmproj fetch doesn't fail the overall redownload, since the
- * primary file is already safely in place by that point.
+ * Find a local GGUF's files in its upstream repo. LM Studio flattens repo subfolders on disk
+ * (`Q4_K_M/x.gguf` is stored as `x.gguf`), so the local path can't be used as the repo path:
+ * match by exact path first, then by file name. A split GGUF resolves to all of its shards.
  *
- * Starts with a cheap repo-existence check (also reused for the mmproj lookup below, so it
- * doesn't cost an extra request on top of what mmproj lookup already needed). A path can
- * *look* like an HF repo (owner/name/file) without actually being one — a self-quantized or
- * fine-tuned model dropped into the models folder under a path that mimics that shape. A 404
- * here means the repo doesn't exist at all, so there's no point starting a (guaranteed-404)
- * file download, or falling back to `lms get` afterward — that would just hit the same
- * nonexistent URL again. Any other failure (gated 401/403, network hiccup) doesn't short-
- * circuit — those repos likely DO exist, so the normal download attempt still proceeds.
+ * @returns `{ ok: true, files }` (repo-relative, shard order) or `{ ok: false, reason }`.
  */
-async function directRedownload({ fileAbsPath, fileRelPath, repo, token, model, quant }) {
-  const label = quant ? `${model.modelKey} ${quant.toUpperCase()}` : model.modelKey;
-
-  const info = await hfLastModified(repo.owner, repo.name);
-  if (!info.ok && info.status === 404) {
-    return {
-      ok: false,
-      notOnHf: true,
-      reason:
-        `no such repo on Hugging Face (${repo.owner}/${repo.name}) — looks like a ` +
-        "self-quantized/fine-tuned or manually imported model, not one downloaded from HF",
-      retryable: false,
-    };
+export function resolveUpstreamFiles(fileRelPath, siblings) {
+  const names = shardNames(path.posix.basename(fileRelPath));
+  const first = path.posix.basename(fileRelPath);
+  const dirs = siblings.includes(fileRelPath)
+    ? [path.posix.dirname(fileRelPath)]
+    : siblings.filter((f) => path.posix.basename(f) === first).map((f) => path.posix.dirname(f));
+  if (dirs.length === 0) return { ok: false, reason: `${first} is not in the upstream repo (renamed or removed)` };
+  if (dirs.length > 1) {
+    return { ok: false, reason: `${first} exists in several upstream folders (${dirs.join(", ")})` };
   }
+  const files = names.map((n) => path.posix.join(dirs[0], n));
+  const missing = files.filter((f) => !siblings.includes(f));
+  if (missing.length > 0) return { ok: false, reason: `upstream repo is missing ${missing.join(", ")}` };
+  return { ok: true, files };
+}
 
-  const primary = await downloadFileDirect({
-    url: hfResolveUrl(repo.owner, repo.name, fileRelPath),
-    destAbsPath: fileAbsPath,
-    token,
-    label,
-  });
-  if (!primary.ok) return primary;
+/**
+ * Direct-download a GGUF model — every shard of it — plus its upstream mmproj sibling, so
+ * redownload can heal a stale or missing mmproj, not just the main weights. All shards are
+ * downloaded and verified before any original is replaced, so a failure part-way never leaves
+ * shards from two different revisions. The mmproj refresh is best-effort: the weights are
+ * already safely in place by then.
+ *
+ * @param files    Repo-relative paths, in the order of `shardPaths(fileAbsPath)`.
+ * @param siblings The repo's file listing ([] when it couldn't be fetched — skips the mmproj).
+ */
+async function directRedownload({ fileAbsPath, files, siblings, repo, token, model, quant }) {
+  const label = quant ? `${model.modelKey} ${quant.toUpperCase()}` : model.modelKey;
+  const dests = shardPaths(fileAbsPath);
+
+  const staged = [];
+  for (const [i, f] of files.entries()) {
+    const res = await downloadFileDirect({
+      url: hfResolveUrl(repo.owner, repo.name, f),
+      destAbsPath: dests[i],
+      token,
+      label: files.length > 1 ? `${label} (${i + 1}/${files.length})` : label,
+      stage: true,
+    });
+    if (!res.ok) {
+      for (const t of staged) await fsp.rm(t, { force: true }).catch(() => {});
+      return res;
+    }
+    staged.push(res.tmpPath);
+  }
+  for (const [i, t] of staged.entries()) await fsp.rename(t, dests[i]);
 
   let mmproj;
-  if (model.format === "gguf" && info.ok) {
-    const repoDir = path.dirname(fileRelPath);
-    const sibling = info.siblings.find((f) => /mmproj/i.test(f) && path.dirname(f) === repoDir);
+  if (model.format === "gguf") {
+    const existing = scanMmprojNear(fileAbsPath);
+    const all = siblings.filter((f) => /mmproj/i.test(f));
+    // Next to the weights if the repo keeps one there, else at the repo root.
+    const nearby = all.filter((f) => path.posix.dirname(f) === path.posix.dirname(files[0]));
+    const candidates = nearby.length > 0 ? nearby : all.filter((f) => !f.includes("/"));
+    // Keep the precision already on disk (F16, BF16, …) when upstream still ships it.
+    const localName = existing.mmprojPath && path.basename(existing.mmprojPath);
+    const sibling = candidates.find((f) => path.posix.basename(f) === localName) || candidates[0];
     if (sibling) {
-      const existing = scanMmprojNear(fileAbsPath);
-      const destAbsPath = path.join(path.dirname(fileAbsPath), path.basename(sibling));
+      const destAbsPath = path.join(path.dirname(fileAbsPath), path.posix.basename(sibling));
       const res = await downloadFileDirect({
         url: hfResolveUrl(repo.owner, repo.name, sibling),
         destAbsPath,
@@ -983,7 +1032,7 @@ async function directRedownload({ fileAbsPath, fileRelPath, repo, token, model, 
         label: `${label} mmproj`,
       });
       if (res.ok) {
-        mmproj = path.basename(sibling);
+        mmproj = path.posix.basename(sibling);
         if (existing.mmprojPath && existing.mmprojPath !== destAbsPath) {
           await fsp.rm(existing.mmprojPath, { force: true });
         }
@@ -1072,6 +1121,52 @@ export async function downloadRoute({ repoRelPath, fileAbsPath, viaLms = false }
   return { direct: false, reason: "can't tell which repo file(s) make up this model" };
 }
 
+const BACKUP_SUFFIX = ".lms-helper-bak";
+
+/**
+ * Run an `lms get` flow for a GGUF with the originals moved aside instead of deleted. `lms get`
+ * picks by quant name, which can match a different file in the same repo, so success means the
+ * exact original file names came back; anything else restores the originals. Ctrl-C during
+ * `lms get` restores them too, then ends the process.
+ */
+async function withBackup(files, fetchAgain) {
+  let interrupted = false;
+  const onSigint = () => {
+    interrupted = true;
+  };
+  process.on("SIGINT", onSigint);
+  const moved = [];
+  let result;
+  try {
+    for (const f of files) {
+      if (!fs.existsSync(f)) continue;
+      await fsp.rename(f, f + BACKUP_SUFFIX);
+      moved.push(f);
+    }
+    const code = fetchAgain();
+    const missing = files.filter((f) => !fs.existsSync(f));
+    if (code !== 0) result = { ok: false, code, reason: `\`lms get\` exited with code ${code}` };
+    else if (missing.length > 0) {
+      result = { ok: false, code, reason: `\`lms get\` did not fetch ${missing.map((f) => path.basename(f)).join(", ")}` };
+    } else result = { ok: true, code };
+  } catch (e) {
+    result = { ok: false, reason: e.message || String(e) };
+  }
+  try {
+    for (const f of moved) {
+      if (result.ok) await fsp.rm(f + BACKUP_SUFFIX, { force: true });
+      else await fsp.rename(f + BACKUP_SUFFIX, f);
+    }
+  } catch (e) {
+    result = { ...result, ok: false, reason: `${result.reason || "cleanup failed"}; originals may remain as *${BACKUP_SUFFIX} (${e.message})` };
+  }
+  if (!result.ok && moved.length > 0) result.reason += " — original files kept";
+  await sleep(0); // let a pending SIGINT reach onSigint before it is removed
+  process.removeListener("SIGINT", onSigint);
+  if (interrupted) process.kill(process.pid, "SIGINT");
+  return result;
+}
+
 /**
  * Force-update one model: (optionally unload), then re-fetch it from Hugging Face. Does NOT
  * prompt — the caller is responsible for confirmation. Returns
@@ -1090,8 +1185,9 @@ export async function downloadRoute({ repoRelPath, fileAbsPath, viaLms = false }
  * repo for a directory (MLX) model; see the direct-download helpers above. That path downloads
  * to temp files and only replaces originals once complete, so it never needs to delete first.
  * The route taken (and why, when it's `lms get`) is always printed.
- * A failed direct attempt falls back to the `lms get` flow below unchanged, which DOES delete
- * first: `lms get` matches by variant name and skips an already-present quant, so the known
+ * A GGUF whose exact file(s) can't be found upstream is refused before anything is touched.
+ * A failed direct attempt falls back to the `lms get` flow below, which takes the old copy away
+ * first (a GGUF is moved aside and restored on failure; a directory is deleted): `lms get` matches by variant name and skips an already-present quant, so the known
  * quant (`model.quantization.name`) is only re-fetched exactly (`get <url>@<quant>`) after the
  * old copy is gone — no variant menu in the normal path; `--select` is only a fallback
  * (interactive runs).
@@ -1114,23 +1210,50 @@ export async function redownloadModel(model, folder, opts = {}) {
   const quant = model.quantization?.name?.toLowerCase();
 
   const blockers = loadedBlockers(fileAbsPath, folder);
-  if (blockers.length > 0) {
-    if (!unload) {
-      return {
-        ok: false,
-        reason: `loaded (${blockers.map((b) => b.identifier).join(", ")}) — unload first`,
-      };
-    }
-    for (const b of blockers) lmsInteractive(["unload", b.identifier]);
+  if (blockers.length > 0 && !unload) {
+    return {
+      ok: false,
+      reason: `loaded (${blockers.map((b) => b.identifier).join(", ")}) — unload first`,
+    };
   }
 
   const route = await downloadRoute({ repoRelPath, fileAbsPath, viaLms });
+
+  // Single-file (GGUF) models: pin down the exact upstream file(s) before unloading or touching
+  // anything. If the listing itself is unavailable (gated, network), carry on with the local
+  // path as the best guess — every later step keeps the originals until it has succeeded.
+  const fileRelPath = repoRelPath.split(/[\\/]/).filter(Boolean).slice(2).join("/");
+  let files = [];
+  let siblings = [];
+  if (fileRelPath) {
+    const info = await hfLastModified(repo.owner, repo.name);
+    if (!info.ok && info.status === 404) {
+      return {
+        ok: false,
+        reason:
+          `no such repo on Hugging Face (${repo.owner}/${repo.name}) — looks like a ` +
+          "self-quantized/fine-tuned or manually imported model, not one downloaded from HF",
+      };
+    }
+    if (info.ok) {
+      siblings = info.siblings;
+      const found = resolveUpstreamFiles(fileRelPath, siblings);
+      if (!found.ok) return { ok: false, reason: `${found.reason} — nothing changed` };
+      files = found.files;
+    } else {
+      const dir = path.posix.dirname(fileRelPath);
+      files = shardNames(path.posix.basename(fileRelPath)).map((n) => path.posix.join(dir, n));
+    }
+  }
+
+  for (const b of blockers) lmsInteractive(["unload", b.identifier]);
+
   if (route.direct) {
     process.stderr.write(c.dim(`  ↓ direct from Hugging Face (${repo.owner}/${repo.name})\n`));
     const token = hfToken();
     const direct =
       route.kind === "file"
-        ? await directRedownload({ fileAbsPath, fileRelPath: route.fileRelPath, repo, token, model, quant })
+        ? await directRedownload({ fileAbsPath, files, siblings, repo, token, model, quant })
         : await directRedownloadDir({ dirAbsPath: fileAbsPath, repo, token, model });
     if (direct.ok) {
       return { ok: true, method: "hf-direct", repoUrl, quant, mmproj: direct.mmproj, files: direct.files };
@@ -1141,20 +1264,21 @@ export async function redownloadModel(model, folder, opts = {}) {
     process.stderr.write(c.dim(`  ↓ lms get (${route.reason})\n`));
   }
 
-  await fsp.rm(fileAbsPath, { recursive: true, force: true });
-  if (!keepPartials) await cleanPartials(fileAbsPath);
+  if (!quant && yes) return { ok: false, reason: "quant unknown; can't pick non-interactively with -y" };
 
-  let code;
-  if (quant) {
+  const paths = fileRelPath ? shardPaths(fileAbsPath) : [fileAbsPath];
+  if (!keepPartials) for (const p of paths) await cleanPartials(p);
+
+  const fetchAgain = () => {
+    if (!quant) return lmsInteractive(["get", repoUrl, "--select"]); // prompting allowed
     // Re-fetch the exact quant the model already had — no variant menu, no re-picking.
-    code = lmsInteractive(["get", `${repoUrl}@${quant}`, "-y"]);
+    const code = lmsInteractive(["get", `${repoUrl}@${quant}`, "-y"]);
     // Only if that exact variant is missing do we (interactively) let lms present its picker.
-    if (code !== 0 && !yes) code = lmsInteractive(["get", repoUrl, "--select"]);
-  } else if (!yes) {
-    // Quant unknown and prompting allowed → lms's variant picker.
-    code = lmsInteractive(["get", repoUrl, "--select"]);
-  } else {
-    return { ok: false, reason: "quant unknown; can't pick non-interactively with -y" };
-  }
+    return code !== 0 && !yes ? lmsInteractive(["get", repoUrl, "--select"]) : code;
+  };
+
+  if (fileRelPath) return { method: "lms-get", repoUrl, quant, ...(await withBackup(paths, fetchAgain)) };
+  await fsp.rm(fileAbsPath, { recursive: true, force: true });
+  const code = fetchAgain();
   return { ok: code === 0, method: "lms-get", code, repoUrl, quant };
 }

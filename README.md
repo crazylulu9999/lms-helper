@@ -219,15 +219,21 @@ pnpm model:redownload gemma-4-26b-a4b-it@q4_k_m -y --unload   # unattended, same
   them behind (and a stale orphaned mmproj can later get silently re-paired with a fresh
   download of the same repo). If no *other* downloaded quant still shares that folder,
   the whole folder is removed instead of just the one file.
+- **Split GGUFs are one model** — every `-0000N-of-0000M.gguf` shard is deleted and
+  re-downloaded together.
+- **Never deletes a GGUF it can't replace** — `redownload` finds the exact file(s) in the
+  upstream repo first (LM Studio flattens repo subfolders, so `Q4_K_M/x.gguf` is matched by
+  name) and stops without changing anything if they're missing or ambiguous.
 - **Prunes** now-empty publisher/repo folders after a delete.
 - **Cleans stale `downloading_*.part` files**, avoiding the "ghost resume" failure from lms#579.
 
-## Why `redownload` deletes first
+## Why `redownload` replaces the old copy first
 
 `lms get` matches by variant name and checks only whether that quant exists on disk — it
 never compares the upstream Hugging Face revision. So re-running `lms get` on an updated
-repo prints `Model already downloaded` and does nothing. `redownload` deletes the local
-variant, then re-fetches the **same** quant with
+repo prints `Model already downloaded` and does nothing. `redownload` takes the local
+variant out of the way (a GGUF is renamed to `*.lms-helper-bak` and restored if the same file
+doesn't come back; an MLX directory is deleted), then re-fetches the **same** quant with
 `lms get "https://huggingface.co/<publisher>/<repo>@<quant>" -y` (full HF URL — the short
 `owner/repo` form stalls on LM Studio's catalog search) so a fresh copy is pulled with no
 variant menu to re-pick. If that exact variant can't be found it falls back to LM Studio's
@@ -239,7 +245,7 @@ interactive `--select` picker (skipped under `-y`). It keeps sibling files (conf
 
 With a token set, `redownload` (and the `model:outdated -i`/`--all` re-download loop, which
 shares the same code path) skips `lms get` entirely and fetches the file(s) straight from HF's
-`resolve/main` endpoint instead — a single `.gguf` for GGUF models, every model file in the
+`resolve/main` endpoint instead — the `.gguf` (every shard of a split one) for GGUF models, every model file in the
 repo (weights, config, tokenizer, …; README/`.gitattributes`/images are skipped) for
 MLX/safetensors directory models — faster than going through LM Studio's own downloader, and
 gated repos work the same way `model:outdated` already uses the token for. It downloads to a
@@ -247,8 +253,8 @@ temp file next to the target and only replaces the original once the transfer is
 complete (byte count checked against `Content-Length`), retrying transient failures (network
 errors, timeouts, 5xx) a few times before giving up; a gated repo the token can't access
 (401/403) or a missing file (404) fails immediately instead of retrying. If the direct
-attempt fails for any reason, it falls back to the normal `lms get` flow above automatically
-— nothing is left half-done either way.
+attempt fails, it falls back to the normal `lms get` flow above automatically. Split GGUFs are
+only swapped in once every shard has been verified.
 
 Which route is used is never silent: before the confirmation, `redownload` prints a `Via:`
 line (`Hugging Face direct` / `lms get (<reason>)` — no token, token rejected by HF,
@@ -289,3 +295,5 @@ A `.env` file in the project root is auto-loaded on every run (see `.env.example
 Values already set in your shell take precedence; override the path with `$DOTENV_PATH`.
 
 Requires Node 18+ (uses `node:readline/promises`).
+
+Run the tests with `pnpm test` (temp folder, fake `lms`, no network).
