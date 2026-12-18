@@ -45,7 +45,7 @@ Options:
   -h, --help          Show this help.
 
 When $HF_TOKEN is set, fetches straight from Hugging Face instead of going through
-\`lms get\`/LM Studio's downloader — faster; works for GGUF (single file; a vision model's
+\`lms get\`/LM Studio's downloader — faster; works for GGUF (all shards; a vision model's
 mmproj sibling is refreshed too) and MLX/safetensors (every model file in the repo). Falls
 back to \`lms get\` automatically if the direct download fails. The \`Via:\` line before the
 confirmation shows which route will be used, and whether the token was applied.`;
